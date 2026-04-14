@@ -10,7 +10,11 @@ from datetime import datetime
 from winotify import Notification, audio
 
 LOG_FILE = "logs.txt"
+RESPONSE_FILE = "responses.txt"
 LOG_LEVELS = ["TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL"]
+
+_req_counter = 0
+
 
 def log(msg, level="INFO"):
     if level not in LOG_LEVELS:
@@ -23,6 +27,28 @@ def log(msg, level="INFO"):
             f.write(line + "\n")
     except Exception:
         pass
+
+
+# 【修改点】：增加 url 参数
+def save_server_response(content, url=None):
+    global _req_counter
+    _req_counter += 1
+    req_id = _req_counter
+    timestamp = datetime.now().strftime("[%Y-%m-%d %H:%M:%S]")
+
+    # 如果有 url 就拼接到头部
+    url_str = f"[URL: {url}] " if url else ""
+    separator = f"\n{'=' * 60}\n[ReqID: {req_id}] {url_str}{timestamp}\n{'=' * 60}\n"
+    save_text = f"{separator}{content}\n"
+
+    try:
+        with open(RESPONSE_FILE, "a", encoding="utf-8") as f:
+            f.write(save_text)
+    except Exception as e:
+        log(f"写入 {RESPONSE_FILE} 失败: {e}", level="ERROR")
+
+    return req_id
+
 
 def send_notification(title, msg, copy_to_clipboard=False):
     if copy_to_clipboard:
@@ -42,6 +68,7 @@ def send_notification(title, msg, copy_to_clipboard=False):
     except Exception as e:
         log(f"通知失败: {e}", level="ERROR")
     log(f"{title}: {msg}", level="INFO")
+
 
 def load_config(config_path):
     if not os.path.exists(config_path):
@@ -75,6 +102,7 @@ def load_config(config_path):
 
     return base_url, cookie_list, options, timeout, delay_range, retry_times, retry_interval
 
+
 def parse_cookie(cookie_str):
     cookies = {}
     for item in cookie_str.split(";"):
@@ -83,6 +111,7 @@ def parse_cookie(cookie_str):
             if len(parts) == 2:
                 cookies[parts[0].strip()] = parts[1].strip()
     return cookies
+
 
 def fetch_formhash(base_url, cookies, headers, timeout):
     try:
@@ -94,9 +123,15 @@ def fetch_formhash(base_url, cookies, headers, timeout):
             m = re.search(pattern, html)
             if m:
                 return m.group(1)
+
+        # 【修改点】：传入 resp.url
+        req_id = save_server_response(html, resp.url)
+        log(f"获取 formhash 失败，服务器返回内容已保存至 {RESPONSE_FILE} (ReqID: {req_id})", level="ERROR")
+
     except Exception as e:
         log(f"获取 formhash 过程中出现网络错误: {e}", level="WARN")
     return None
+
 
 def fetch_continuous_days(base_url, cookies, headers, timeout):
     try:
@@ -104,9 +139,17 @@ def fetch_continuous_days(base_url, cookies, headers, timeout):
         sign_page = f"{base_url}/k_misign-sign.html"
         resp = scraper.get(sign_page, headers=headers, cookies=cookies, timeout=timeout)
         m = re.search(r'<input type="hidden" class="hidnum" id="lxdays" value="(\d+)">', resp.text)
+
+        if not m:
+            # 【修改点】：传入 resp.url
+            req_id = save_server_response(resp.text, resp.url)
+            log(f"获取连续签到天数失败，服务器返回内容已保存至 {RESPONSE_FILE} (ReqID: {req_id})", level="WARN")
+
         return m.group(1) if m else None
-    except:
+    except Exception as e:
+        log(f"获取连续签到天数网络错误: {e}", level="WARN")
         return None
+
 
 def sign_account(base_url, cookie_str, timeout):
     cookies = parse_cookie(cookie_str)
@@ -126,14 +169,28 @@ def sign_account(base_url, cookie_str, timeout):
         resp = scraper.get(url, headers=headers, cookies=cookies, timeout=timeout)
         text = resp.text.strip()
 
-        if "今日已签" in text:
-            msg = "今日已签，明日再来~"
-        elif "签到成功" in text or "已签到" in text:
+        req_id = save_server_response(text, resp.url)
+
+        # 检测重定向
+        if resp.url != url:
+            log(f"签到请求被重定向！原URL: {url} -> 实际到达: {resp.url} (ReqID: {req_id})。通常意味着Cookie已失效或被防CC机制拦截",
+                level="ERROR")
+            return f"失败：请求被重定向至其他页面 (详情请查看 {RESPONSE_FILE}, ID: {req_id})"
+
+        log(f"签到接口已响应，返回内容已保存至 {RESPONSE_FILE} (ReqID: {req_id})", level="TRACE")
+
+        # 【终极优化判断逻辑】：以“是否拿到奖励”作为最高优先级，完全无视返回的是HTML还是XML
+        if "获得随机奖励" in text:
             m = re.search(r"获得随机奖励\s*(.*?)。", text)
-            reward = m.group(1) if m else "成功"
+            reward = m.group(1) if m else "未知"
             msg = f"签到成功，奖励：{reward}"
+        elif "今日已签" in text or "已签到" in text:
+            # 走到这里说明只有签到状态，没有奖励（对应那个简短的XML）
+            msg = "今日已签，明日再来~"
         else:
-            return f"失败：服务器返回异常内容"
+            # 真正的异常
+            log(f"签到请求返回异常 (ReqID: {req_id})，请对照 {RESPONSE_FILE} 排查", level="ERROR")
+            return f"失败：服务器返回异常内容 (详情请查看 {RESPONSE_FILE}, ID: {req_id})"
 
         days = fetch_continuous_days(base_url, cookies, headers, timeout)
         if days:
